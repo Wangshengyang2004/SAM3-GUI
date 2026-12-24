@@ -254,3 +254,33 @@ def test_predictor_init_state_compatibility_ignores_default_offload_state():
 
     with pytest.raises(TypeError, match="offload_state_to_cpu=True"):
         predictor.model.init_state(resource_path="images", offload_state_to_cpu=True)
+
+
+def test_video_only_blocks_mutation_of_its_own_session():
+    from sam3_gui.sam31_backend import Sam31SessionBusy
+
+    class Predictor:
+        def handle_request(self, request):
+            if request["type"] == "start_session":
+                return {"session_id": request["resource_path"]}
+            return {"outputs": {"out_obj_ids": [1]}}
+
+        def handle_stream_request(self, request):
+            yield {"frame_index": 0}
+            yield {"frame_index": 1}
+
+    backend = Sam31Backend()
+    backend.predictor = Predictor()
+    video = backend.start_session("video")
+    backend.add_prompt(video, 0, text="cup")
+    stream = backend.propagate(video)
+    assert next(stream)["frame_index"] == 0
+    with pytest.raises(Sam31SessionBusy):
+        backend.reset_session(video)
+    with backend.image_request():
+        image = backend.start_session("image")
+        backend.add_prompt(image, 0, text="cup")
+        backend.close_session(image)
+    assert next(stream)["frame_index"] == 1
+    stream.close()
+    backend.close_session(video)

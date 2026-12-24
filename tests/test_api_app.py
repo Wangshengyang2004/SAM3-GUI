@@ -17,6 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeBackend:
+    def image_request(self):
+        from contextlib import nullcontext
+        return nullcontext()
+
     version = "sam3.1"
 
     def __init__(self):
@@ -104,7 +108,8 @@ def _client_with_fake_backend(root_dir=None):
     return TestClient(app), fake
 
 
-def test_api_health_and_docs_do_not_load_model():
+def test_api_health_and_docs_do_not_load_model(monkeypatch):
+    monkeypatch.setenv("SAM3_MODEL_REVISION", "sha256:test-checkpoint")
     client, fake = _client_with_fake_backend()
 
     response = client.get("/api/health")
@@ -114,6 +119,7 @@ def test_api_health_and_docs_do_not_load_model():
     assert response.json()["checkpoint_available"] is True
     assert response.json()["will_download_checkpoint"] is False
     assert response.json()["use_fa3"] is False
+    assert response.json()["model_revision"] == "sha256:test-checkpoint"
     assert "checkpoint_path" not in response.json()
     assert fake.predictor is None
     assert client.get("/docs").status_code == 200
@@ -495,6 +501,31 @@ def test_segment_image_text_plus_box(tmp_path):
     assert kwargs["bounding_box_labels"] == [1]
 
 
+def test_segment_image_returns_outputs_and_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAM3_MODEL_REVISION", "sha256:test-checkpoint")
+    image_path = tmp_path / "image.png"
+    _write_test_png(image_path, height=100, width=200)
+    client, _ = _client_with_fake_backend()
+
+    response = client.post(
+        "/api/images/segment",
+        files={"file": ("image.png", image_path.read_bytes(), "image/png")},
+        data={"text": "bowl"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["prompt"] == "bowl"
+    assert body["model_revision"] == "sha256:test-checkpoint"
+    assert body["image_size"] == [100, 200]
+    assert "instances" not in body
+    assert body["outputs"]["object_ids"] == [0, 1]
+    assert body["outputs"]["probabilities"][0] == pytest.approx(0.95)
+    assert body["outputs"]["boxes_xywh"][0] == pytest.approx([0.1, 0.1, 0.2, 0.2])
+    assert body["outputs"]["mask_count"] == 2
+    assert "masks_rle" in body["outputs"]
+
+
 def test_segment_image_aspire_format(tmp_path):
     image_path = tmp_path / "image.png"
     _write_test_png(image_path, height=100, width=200)
@@ -555,3 +586,24 @@ def test_serialize_instances_pixel_boxes():
     )
     assert instances[0]["box_xywh"] == pytest.approx([20.0, 20.0, 100.0, 25.0])
     assert instances[0]["label"] == "bowl"
+
+
+def test_robot_segment_preserves_frame_identity_and_row_major_runs(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAM3_MODEL_REVISION", "sha256:test")
+    client, backend = _client_with_fake_backend()
+    path = tmp_path / "image.png"
+    _write_test_png(path, height=2, width=2)
+    data = dict(scene_id="s", object_id="o", camera_id="c", frame_timestamp_ns=123)
+    files = {"color": ("image.png", path.read_bytes(), "image/png")}
+    response = client.post("/segment", files=files, data={**data, "bbox_xyxy": "[0,0,2,2]"})
+    assert response.status_code == 200
+    result = response.json()
+    assert all(result[key] == value for key, value in data.items())
+    assert result["mask_true_runs"] == [[0, 1], [3, 1]]
+    assert result["mask_pixel_count"] == 2
+    assert result["model_revision"] == client.get("/health").json()["model_revision"]
+    assert backend.closed == ["session-1"]
+    assert not Path(backend.resource_path).exists()
+    bad = client.post("/segment", files=files, data={**data, "bbox_xyxy": "[0,0,3,2]"})
+    assert bad.status_code == 400
+    assert len(backend.prompts) == 1

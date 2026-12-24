@@ -5,7 +5,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
+import cv2
 import numpy as np
+import torch
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from gradio.routes import mount_gradio_app
 from PIL import Image, UnidentifiedImageError
@@ -17,8 +19,11 @@ from sam3_gui.sam31_backend import (
     Sam31BackendConfig,
     Sam31ModelLoadError,
     Sam31ObjectNotFound,
+    Sam31SessionBusy,
     Sam31SessionNotFound,
     current_sam3_commit,
+    normalize_xyxy_box,
+    to_numpy,
     output_masks_by_obj,
     serialize_instances,
     serialize_outputs,
@@ -242,10 +247,10 @@ def _resolve_resource_path(root_path: Path, resource_path: str) -> Path:
     return resolved
 
 
-async def _write_upload_with_limit(file: UploadFile, path: str) -> None:
+def _write_upload_with_limit(file: UploadFile, path: str) -> None:
     total_bytes = 0
     with open(path, "wb") as output:
-        while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+        while chunk := file.file.read(UPLOAD_CHUNK_BYTES):
             total_bytes += len(chunk)
             if total_bytes > MAX_UPLOAD_BYTES:
                 raise HTTPException(
@@ -289,7 +294,28 @@ def _load_static_rgb(path: str) -> tuple[np.ndarray, str]:
         ) from exc
 
 
+def encode_true_runs(mask: np.ndarray) -> list[list[int]]:
+    flat = np.asarray(mask, dtype=bool).reshape(-1)
+    padded = np.pad(flat.astype(np.int8), (1, 1))
+    changes = np.flatnonzero(np.diff(padded))
+    return [[int(start), int(end - start)] for start, end in changes.reshape(-1, 2)]
+
+
+def _infer_image(backend, path, **prompt):
+    with backend.image_request():
+        session_id = backend.start_session(path)
+        try:
+            return backend.add_prompt(session_id, 0, **prompt)["outputs"]
+        finally:
+            try:
+                backend.close_session(session_id)
+            except Exception:
+                logger.exception("Failed to close stateless image session %s", session_id)
+
+
 def _api_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, Sam31SessionBusy):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, (Sam31SessionNotFound, Sam31ObjectNotFound)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, FileNotFoundError):
@@ -321,6 +347,7 @@ def create_app(
         use_fa3=use_fa3,
     )
     backend = Sam31Backend(config)
+    model_revision = os.environ.get("SAM3_MODEL_REVISION")
     app = FastAPI(
         title="SAM3-GUI API",
         version="3.1",
@@ -343,6 +370,7 @@ def create_app(
                 "modelscope": SAM31_MODELSCOPE_REPO,
             },
             "checkpoint_name": SAM31_CHECKPOINT_NAME,
+            "model_revision": model_revision,
             "checkpoint_available": backend_status["checkpoint_available"],
             "will_download_checkpoint": backend_status["will_download_checkpoint"],
             "use_fa3": backend_status["use_fa3"],
@@ -423,7 +451,7 @@ def create_app(
             raise _api_error(exc) from exc
 
     @app.post("/api/images/segment")
-    async def segment_image(
+    def segment_image(
         file: UploadFile = File(...),
         text: str | None = Form(None),
         points: str | None = Form(None),
@@ -446,24 +474,16 @@ def create_app(
         )
         fd, path = tempfile.mkstemp(prefix="sam31-image-")
         os.close(fd)
-        session_id = None
-        active_backend = None
         try:
-            await _write_upload_with_limit(file, path)
+            _write_upload_with_limit(file, path)
             img, suffix = _load_static_rgb(path)
             image_path = f"{path}{suffix}"
             os.replace(path, image_path)
             path = image_path
             image_size = (int(img.shape[0]), int(img.shape[1]))
-            active_backend = get_backend()
-            session_id = active_backend.start_session(path)
-            response = active_backend.add_prompt(
-                session_id,
-                0,
-                output_prob_thresh=output_prob_thresh,
-                **prompt_kwargs,
+            raw_outputs = _infer_image(
+                get_backend(), path, output_prob_thresh=output_prob_thresh, **prompt_kwargs
             )
-            raw_outputs = response.get("outputs")
             outputs = serialize_outputs(raw_outputs, include_masks=True)
             if include_overlay:
                 masks = output_masks_by_obj(raw_outputs, image_size)
@@ -480,8 +500,9 @@ def create_app(
                 "outputs": outputs,
                 "image_size": [image_size[0], image_size[1]],
             }
-            if response_format == "aspire":
+            if response_format == "aspire" or model_revision is not None:
                 payload["prompt"] = prompt_text
+            if response_format == "aspire":
                 payload["instances"] = serialize_instances(
                     raw_outputs,
                     label=prompt_text,
@@ -489,24 +510,92 @@ def create_app(
                     box_format=box_format,
                     image_size=image_size,
                 )
+            if model_revision is not None:
+                payload["model_revision"] = model_revision
             return payload
         except HTTPException:
             raise
         except Exception as exc:
             raise _api_error(exc) from exc
         finally:
-            if session_id is not None:
-                try:
-                    active_backend.close_session(session_id)
-                except Exception:
-                    logger.exception(
-                        "Failed to close stateless image session %s", session_id
-                    )
             try:
                 os.remove(path)
             except OSError:
                 pass
-            await file.close()
+            file.file.close()
+
+    @app.get("/health")
+    def robot_health():
+        cuda = torch.cuda.is_available()
+        return {
+            "ok": cuda and bool(model_revision),
+            "api_version": 1,
+            "cuda": cuda,
+            "gpu": torch.cuda.get_device_name(config.device_id) if cuda else None,
+            "model_revision": model_revision,
+        }
+
+    @app.post("/segment")
+    def segment(
+        color: UploadFile = File(...),
+        scene_id: str = Form(...),
+        object_id: str = Form(...),
+        camera_id: str = Form(...),
+        frame_timestamp_ns: int = Form(..., gt=0),
+        bbox_xyxy: str = Form(...),
+        threshold: float = Form(0.35, ge=0, le=1),
+    ):
+        if not model_revision:
+            raise HTTPException(503, "SAM3_MODEL_REVISION is required for robot masks")
+        try:
+            box = json.loads(bbox_xyxy)
+            if not isinstance(box, list) or len(box) != 4:
+                raise ValueError("Expected four box coordinates")
+            x1, y1, x2, y2 = map(float, box)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(400, "Invalid bbox_xyxy") from exc
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "upload")
+            _write_upload_with_limit(color, path)
+            rgb, _ = _load_static_rgb(path)
+            height, width = rgb.shape[:2]
+            if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                raise HTTPException(400, "bbox_xyxy is outside the image")
+            # Preserve the robot client's original JPEG preprocessing.
+            jpg = path + ".jpg"
+            if not cv2.imwrite(jpg, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)):
+                raise HTTPException(500, "Failed to prepare robot frame")
+            outputs = _infer_image(
+                get_backend(), jpg,
+                bounding_boxes=[normalize_xyxy_box((x1, y1, x2, y2), width, height)],
+                bounding_box_labels=[1],
+                output_prob_thresh=threshold,
+            )
+        masks = output_masks_by_obj(outputs, target_shape=(height, width))
+        scores = to_numpy(outputs.get("out_probs", []), dtype=np.float32).reshape(-1)
+        ids = to_numpy(outputs.get("out_obj_ids", []), dtype=np.int64).reshape(-1)
+        candidates = [
+            (float(scores[i]) if i < len(scores) else 0.0, int(obj))
+            for i, obj in enumerate(ids) if int(obj) in masks
+        ]
+        if not candidates:
+            raise HTTPException(500, "SAM3 returned no mask")
+        score, segment_id = max(candidates, key=lambda item: item[0])
+        mask = masks[segment_id]
+        return {
+            "ok": True,
+            "api_version": 1,
+            "scene_id": scene_id,
+            "object_id": object_id,
+            "camera_id": camera_id,
+            "frame_timestamp_ns": frame_timestamp_ns,
+            "model_revision": model_revision,
+            "image_shape": [height, width],
+            "segment_id": segment_id,
+            "score": score,
+            "mask_true_runs": encode_true_runs(mask),
+            "mask_pixel_count": int(np.count_nonzero(mask)),
+        }
 
     demo = make_demo(
         root_dir,

@@ -188,3 +188,32 @@ All formats include `image_size: [height, width]` and `outputs` with legacy para
 ```
 
 Use `box_format=xywh_pixel` with `response_format=aspire` when clients need pixel-space boxes. Decode masks with `pycocotools.mask.decode` and cast to `uint8` for downstream geometry.
+
+## reBot frame segmentation
+
+Use the same server on port 18890 for the GUI, video sessions and robot frames.
+GET /health reports the robot API version, CUDA device and model revision.
+POST /segment accepts multipart color, scene_id, object_id, camera_id,
+frame_timestamp_ns, bbox_xyxy (JSON pixel coordinates) and optional threshold
+(default 0.35). The response echoes frame identity and returns mask_true_runs as
+zero-based row-major [start, length] pairs. Set SAM3_MODEL_REVISION to the
+checkpoint digest in the deployment. The GUI image API retains COCO RLE.
+
+Image requests have priority between video frames. A second operation modifying
+the same streaming session returns HTTP 409 until propagation finishes.
+
+## Compose deployment
+
+Apply `patches/sam31-bounds.patch` with `git apply` in a SAM3 checkout at
+`8a0d491a3db545df8ef4a72893a01dbb5de8a33d` before building. This fixes
+batched tracking at the end of a video and with a nonzero prompt frame.
+Use absolute paths in an untracked `.env` for the following build inputs.
+
+- `SAM3_SOURCE` points to that checkout with `model/sam3.1_multiplex.pt`.
+- `SAM3_ENV` points to the Linux uv environment with SAM3 and GUI dependencies.
+- `UV_PYTHON_ROOT` is the managed Python installation containing the interpreter
+  targeted by the environment's bin/python symlink.
+- `SAM3_RUNTIME` contains writable data and cache directories.
+
+Run `docker compose up -d --build`. The default is localhost port 18890 on GPU 0.
+Override SAM3_BIND_ADDRESS and SAM3_GPU_DEVICE for a private network deployment.

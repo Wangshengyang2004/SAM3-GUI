@@ -1,0 +1,31 @@
+diff --git a/sam3/model/sam3_multiplex_detector.py b/sam3/model/sam3_multiplex_detector.py
+index e7c1db8..2fdf877 100644
+--- a/sam3/model/sam3_multiplex_detector.py
++++ b/sam3/model/sam3_multiplex_detector.py
+@@ -716,9 +716,10 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
+             Tuple of (out, backbone_out) where out contains detection results for frame_idx.
+         """
+         # Calculate valid frame range based on max_frame_num_to_track
+-        if max_frame_num_to_track is not None:
+-            if propagate_in_video_start_frame_idx is None:
+-                propagate_in_video_start_frame_idx = 0
++        if (
++            max_frame_num_to_track is not None
++            and propagate_in_video_start_frame_idx is not None
++        ):
+             if track_in_reverse:
+                 valid_frame_start = (
+                     propagate_in_video_start_frame_idx - max_frame_num_to_track + 1
+@@ -726,8 +727,10 @@ class Sam3MultiplexDetector(Sam3MultiplexImageBase):
+                 valid_frame_end = propagate_in_video_start_frame_idx
+             else:
+                 valid_frame_start = propagate_in_video_start_frame_idx
+-                valid_frame_end = (
+-                    propagate_in_video_start_frame_idx + max_frame_num_to_track
++                # The processing order includes the last tracked frame.
++                valid_frame_end = min(
++                    num_frames,
++                    propagate_in_video_start_frame_idx + max_frame_num_to_track + 1,
+                 )
+         else:
+             valid_frame_start = 0

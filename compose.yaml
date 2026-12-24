@@ -1,0 +1,65 @@
+name: rebot-sam3
+
+services:
+  sam3-gui:
+    image: rebot-sam3-gui:sam31-unified-4faf5f08
+    build:
+      context: .
+      dockerfile: Dockerfile
+      additional_contexts:
+        sam3_env: ${SAM3_ENV:?set in .env}
+        uv_python: ${UV_PYTHON_ROOT:?set in .env}
+        sam3_source: ${SAM3_SOURCE:?set in .env}
+      args:
+        UV_PYTHON_ROOT: ${UV_PYTHON_ROOT:?set in .env}
+        SAM3_GUI_REVISION: ${SAM3_GUI_REVISION:-unknown}
+        SAM3_SOURCE_REVISION: 4faf5f0803e70e7ea929ba271c0e138e49e189bd
+        SAM3_CHECKPOINT_SHA256: 0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6
+    container_name: rebot-sam3-gui
+    restart: unless-stopped
+    init: true
+    shm_size: 16gb
+    read_only: true
+    ports:
+      - "${SAM3_BIND_ADDRESS:-127.0.0.1}:${SAM3_PORT:-18890}:8890"
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${SAM3_GPU_DEVICE:-0}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      SAM3_MODEL_REVISION: sha256:0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${SAM3_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ${SAM3_SOURCE:?set in .env}/model/sam3.1_multiplex.pt
+        target: /models/sam3.1_multiplex.pt
+        read_only: true
+      - type: bind
+        source: ${SAM3_RUNTIME:?set in .env}/data
+        target: /data
+      - type: bind
+        source: ${SAM3_RUNTIME:?set in .env}/cache
+        target: /cache
+    tmpfs:
+      - /tmp:size=4g,mode=1777
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8890/api/health', timeout=4).read()"
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 5
+    command:
+      - server.name=0.0.0.0
+      - server.port=8890
+      - data.root_dir=/data
+      - sam.checkpoint_path=/models/sam3.1_multiplex.pt
+      - sam.gpus=[0]
+      - sam.use_fa3=false

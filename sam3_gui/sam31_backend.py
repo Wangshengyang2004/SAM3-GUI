@@ -1,6 +1,7 @@
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from functools import wraps
 from inspect import Parameter, signature
 from dataclasses import dataclass
@@ -22,6 +23,10 @@ from sam3_gui.sam31_constants import (
 
 class Sam31ModelLoadError(RuntimeError):
     """Raised when the native SAM 3.1 predictor cannot be constructed."""
+
+
+class Sam31SessionBusy(RuntimeError):
+    """A video stream is currently updating this session."""
 
 
 class Sam31SessionNotFound(LookupError):
@@ -306,6 +311,8 @@ def serialize_instances(
 
 
 def current_sam3_commit() -> str | None:
+    if revision := os.getenv("SAM3_SOURCE_REVISION"):
+        return revision
     try:
         import sam3
 
@@ -346,6 +353,22 @@ class Sam31Backend:
         self._session_object_counts: dict[str, int] = {}
         self._session_object_ids: dict[str, set[int]] = {}
         self._predictor_lock = threading.RLock()
+        self._streaming: set[str] = set()
+        self._images = threading.Condition()
+        self._pending_images = 0
+
+    @contextmanager
+    def image_request(self):
+        """Run one isolated image session before the next video frame."""
+        with self._images:
+            self._pending_images += 1
+        try:
+            with self._predictor_lock:
+                yield
+        finally:
+            with self._images:
+                self._pending_images -= 1
+                self._images.notify_all()
 
     @property
     def version(self) -> str:
@@ -423,6 +446,8 @@ class Sam31Backend:
             return session_id
 
     def _ensure_session(self, session_id: str) -> None:
+        if session_id in self._streaming:
+            raise Sam31SessionBusy("Video propagation is already running for this session")
         if session_id not in self._active_sessions:
             raise Sam31SessionNotFound(f"Session not found: {session_id}")
 
@@ -525,7 +550,20 @@ class Sam31Backend:
                 request["max_frame_num_to_track"] = int(max_frame_num_to_track)
             if self._session_object_counts.get(session_id) == 0:
                 return
-            with torch_autocast_context():
-                yield from self.ensure_predictor().handle_stream_request(
-                    request=request
-                )
+            stream = self.ensure_predictor().handle_stream_request(request=request)
+            self._streaming.add(session_id)
+
+        # Never hold the GPU lock across a yield to a GUI or HTTP consumer.
+        try:
+            while True:
+                with self._images:
+                    self._images.wait_for(lambda: self._pending_images == 0)
+                with self._predictor_lock, torch_autocast_context():
+                    frame = next(stream, None)
+                if frame is None:
+                    break
+                yield frame
+        finally:
+            with self._predictor_lock:
+                self._streaming.discard(session_id)
+                stream.close()

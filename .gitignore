@@ -190,3 +190,6 @@ runtime/
 # Logs
 *.log
 output/
+
+.env
+.env.*

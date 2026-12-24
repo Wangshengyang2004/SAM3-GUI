@@ -113,3 +113,43 @@ def test_native_sam31_real_mp4_text_box_prompt_smoke(
     finally:
         closed = client.delete(f"/api/sessions/{session_id}")
         assert closed.status_code == 200
+
+
+def test_tracking_bounds_from_middle_frame(
+    require_sam31_checkpoint, test_video_path, tmp_path
+):
+    import cv2
+
+    from sam3_gui.sam31_backend import Sam31Backend, Sam31BackendConfig
+
+    video = cv2.VideoCapture(test_video_path)
+    try:
+        for index in range(7):
+            ok, image = video.read()
+            assert ok and cv2.imwrite(str(tmp_path / f"{index:05}.jpg"), image)
+    finally:
+        video.release()
+
+    backend = Sam31Backend(Sam31BackendConfig(checkpoint_path=require_sam31_checkpoint))
+    for direction, start, limit, expected in [
+        ("forward", 3, 2, [3, 4, 5]),
+        ("forward", None, 2, [3, 4, 5]),
+        ("forward", 3, 9, [3, 4, 5, 6]),
+        ("backward", 3, 2, [2, 1]),
+        ("both", None, None, [3, 4, 5, 6, 2, 1, 0]),
+    ]:
+        session = backend.start_session(str(tmp_path))
+        try:
+            prompt = backend.add_prompt(
+                session,
+                3,
+                text="vehicle",
+                bounding_boxes=[[0.4094, 0.8184, 0.3274, 0.1816]],
+                bounding_box_labels=[1],
+                output_prob_thresh=0.01,
+            )
+            assert len(prompt["outputs"]["out_obj_ids"]) > 0
+            frames = backend.propagate(session, direction, start, limit, 0.01)
+            assert [int(frame["frame_index"]) for frame in frames] == expected
+        finally:
+            backend.close_session(session)
