@@ -102,8 +102,6 @@ Frame indices and object IDs must be non-negative. Probability thresholds must b
 | `bounding_box_labels` | | JSON array; defaults to all `1` |
 | `rel_coordinates` | | Default `true`. Set `false` for pixel `[x,y]` points |
 | `output_prob_thresh` | | Default `0.5` |
-| `response_format` | | `legacy` (default) or `aspire` |
-| `box_format` | | `xywh_normalized` (default) or `xywh_pixel` |
 | `include_overlay` | | Default `false` |
 
 Uploads are streamed to disk and limited to 20 MiB. The endpoint accepts single-frame BMP, JPEG, PNG, TIFF, and WebP images up to 40,000,000 pixels. Oversized uploads/images return `413`; unsupported, invalid, or animated image content returns `415`.
@@ -124,7 +122,6 @@ Text with per-instance list response:
 curl -X POST http://127.0.0.1:8890/api/images/segment \
   -F file=@/path/to/image.jpg \
   -F text=bowl \
-  -F response_format=aspire
 ```
 
 Point prompt with pixel coordinates:
@@ -135,7 +132,6 @@ curl -X POST http://127.0.0.1:8890/api/images/segment \
   -F 'points=[[320,240]]' \
   -F 'point_labels=[1]' \
   -F rel_coordinates=false \
-  -F response_format=aspire
 ```
 
 Text plus box:
@@ -146,14 +142,11 @@ curl -X POST http://127.0.0.1:8890/api/images/segment \
   -F text=vehicle \
   -F 'bounding_boxes=[[0.2,0.2,0.4,0.5]]' \
   -F 'bounding_box_labels=[1]' \
-  -F response_format=aspire
 ```
 
 ### Responses
 
-All formats include `image_size: [height, width]` and `outputs` with legacy parallel arrays.
-
-`response_format=legacy` (default):
+The endpoint returns `image_size: [height, width]` and `outputs` as parallel arrays. When `SAM3_MODEL_REVISION` is set, the response also includes `model_revision` and `prompt` (the text field or `null`). `boxes_xywh` is normalized. Clients that want a per-object list zip the arrays themselves.
 
 ```json
 {
@@ -168,26 +161,7 @@ All formats include `image_size: [height, width]` and `outputs` with legacy para
 }
 ```
 
-`response_format=aspire` adds `prompt` and `instances`:
-
-```json
-{
-  "prompt": "bowl",
-  "image_size": [480, 640],
-  "instances": [
-    {
-      "object_id": 0,
-      "score": 0.95,
-      "label": "bowl",
-      "box_xywh": [0.1, 0.1, 0.5, 0.5],
-      "mask_rle": {"size": [480, 640], "counts": "..."}
-    }
-  ],
-  "outputs": { "...": "same legacy arrays as above" }
-}
-```
-
-Use `box_format=xywh_pixel` with `response_format=aspire` when clients need pixel-space boxes. Decode masks with `pycocotools.mask.decode` and cast to `uint8` for downstream geometry.
+Decode masks with `pycocotools.mask.decode` and cast to `uint8` for downstream geometry.
 
 ## reBot frame segmentation
 

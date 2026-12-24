@@ -9,7 +9,6 @@ from sam3_gui.api_app import create_app
 from sam3_gui.sam31_backend import (
     Sam31ObjectNotFound,
     Sam31SessionNotFound,
-    serialize_instances,
 )
 
 
@@ -434,7 +433,8 @@ def test_segment_image_cleanup_failure_is_logged(tmp_path, caplog):
     assert "Failed to close stateless image session session-1" in caplog.text
 
 
-def test_api_segment_image_with_text_uses_single_frame_session(tmp_path):
+def test_api_segment_image_with_text_uses_single_frame_session(tmp_path, monkeypatch):
+    monkeypatch.delenv("SAM3_MODEL_REVISION", raising=False)
     image_path = tmp_path / "image.png"
     _write_test_png(image_path)
     client, fake = _client_with_fake_backend()
@@ -449,7 +449,8 @@ def test_api_segment_image_with_text_uses_single_frame_session(tmp_path):
     body = response.json()
     assert body["outputs"]["object_ids"] == [0]
     assert body["image_size"] == [12, 16]
-    assert "instances" not in body
+    assert set(body) == {"image_size", "outputs"}
+    assert "masks_rle" in body["outputs"]
     assert fake.prompts[0][0] == "session-1"
     assert fake.prompts[0][1] == 0
     assert fake.prompts[0][2]["text"] == "person"
@@ -524,68 +525,6 @@ def test_segment_image_returns_outputs_and_prompt(tmp_path, monkeypatch):
     assert body["outputs"]["boxes_xywh"][0] == pytest.approx([0.1, 0.1, 0.2, 0.2])
     assert body["outputs"]["mask_count"] == 2
     assert "masks_rle" in body["outputs"]
-
-
-def test_segment_image_aspire_format(tmp_path):
-    image_path = tmp_path / "image.png"
-    _write_test_png(image_path, height=100, width=200)
-    client, _ = _client_with_fake_backend()
-
-    response = client.post(
-        "/api/images/segment",
-        files={"file": ("image.png", image_path.read_bytes(), "image/png")},
-        data={
-            "text": "bowl",
-            "response_format": "aspire",
-            "box_format": "xywh_pixel",
-        },
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["prompt"] == "bowl"
-    assert body["image_size"] == [100, 200]
-    assert len(body["instances"]) == 2
-    assert body["instances"][0]["score"] == pytest.approx(0.95)
-    assert body["instances"][0]["label"] == "bowl"
-    assert body["instances"][0]["box_xywh"] == pytest.approx([20.0, 10.0, 40.0, 20.0])
-    assert "mask_rle" in body["instances"][0]
-    assert body["outputs"]["mask_count"] == 2
-
-
-def test_segment_image_legacy_unchanged(tmp_path):
-    image_path = tmp_path / "image.png"
-    _write_test_png(image_path)
-    client, _ = _client_with_fake_backend()
-
-    response = client.post(
-        "/api/images/segment",
-        files={"file": ("image.png", image_path.read_bytes(), "image/png")},
-        data={"text": "person", "response_format": "legacy"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert set(body.keys()) == {"outputs", "image_size"}
-    assert body["outputs"]["object_ids"] == [0]
-    assert "masks_rle" in body["outputs"]
-
-
-def test_serialize_instances_pixel_boxes():
-    outputs = {
-        "out_obj_ids": [0],
-        "out_probs": [0.9],
-        "out_boxes_xywh": [[0.1, 0.2, 0.5, 0.25]],
-        "out_binary_masks": [[[1, 0], [0, 1]]],
-    }
-    instances = serialize_instances(
-        outputs,
-        label="bowl",
-        box_format="xywh_pixel",
-        image_size=(100, 200),
-    )
-    assert instances[0]["box_xywh"] == pytest.approx([20.0, 20.0, 100.0, 25.0])
-    assert instances[0]["label"] == "bowl"
 
 
 def test_robot_segment_preserves_frame_identity_and_row_major_runs(tmp_path, monkeypatch):

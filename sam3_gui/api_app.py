@@ -25,7 +25,6 @@ from sam3_gui.sam31_backend import (
     normalize_xyxy_box,
     to_numpy,
     output_masks_by_obj,
-    serialize_instances,
     serialize_outputs,
 )
 from sam3_gui.sam31_constants import (
@@ -460,8 +459,6 @@ def create_app(
         bounding_box_labels: str | None = Form(None),
         rel_coordinates: bool = Form(True),
         output_prob_thresh: float = Form(0.5, ge=0, le=1),
-        response_format: Literal["legacy", "aspire"] = Form("legacy"),
-        box_format: Literal["xywh_normalized", "xywh_pixel"] = Form("xywh_normalized"),
         include_overlay: bool = Form(False),
     ):
         prompt_kwargs = _parse_segment_prompt_form(
@@ -495,22 +492,12 @@ def create_app(
                     compose_img_mask(img, palette[idx_mask]).shape
                 )
 
-            prompt_text = prompt_kwargs.get("text")
             payload: dict[str, Any] = {
                 "outputs": outputs,
                 "image_size": [image_size[0], image_size[1]],
             }
-            if response_format == "aspire" or model_revision is not None:
-                payload["prompt"] = prompt_text
-            if response_format == "aspire":
-                payload["instances"] = serialize_instances(
-                    raw_outputs,
-                    label=prompt_text,
-                    include_masks=True,
-                    box_format=box_format,
-                    image_size=image_size,
-                )
             if model_revision is not None:
+                payload["prompt"] = prompt_kwargs.get("text")
                 payload["model_revision"] = model_revision
             return payload
         except HTTPException:

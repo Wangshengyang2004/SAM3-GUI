@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from functools import wraps
 from inspect import Parameter, signature
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import cv2
 import numpy as np
@@ -261,53 +261,6 @@ def serialize_outputs(
     if include_masks:
         payload["masks_rle"] = [mask_to_rle(mask) for mask in masks]
     return payload
-
-
-def _box_xywh_to_pixels(box: list[float], image_size: tuple[int, int]) -> list[float]:
-    height, width = image_size
-    x, y, w, h = box
-    return [
-        float(x * width),
-        float(y * height),
-        float(w * width),
-        float(h * height),
-    ]
-
-
-def serialize_instances(
-    outputs: dict[str, Any] | None,
-    *,
-    label: str | None = None,
-    include_masks: bool = True,
-    box_format: Literal["xywh_normalized", "xywh_pixel"] = "xywh_normalized",
-    image_size: tuple[int, int] | None = None,
-) -> list[dict[str, Any]]:
-    outputs = outputs or {}
-    obj_ids = to_numpy(outputs.get("out_obj_ids", []), dtype=np.int64).reshape(-1)
-    probs = to_numpy(outputs.get("out_probs", []), dtype=np.float32).reshape(-1)
-    boxes = to_numpy(outputs.get("out_boxes_xywh", []), dtype=np.float32)
-    masks = outputs.get("out_binary_masks", [])
-    if hasattr(masks, "detach") or hasattr(masks, "numpy"):
-        masks = to_numpy(masks)
-
-    instances: list[dict[str, Any]] = []
-    for idx, obj_id in enumerate(obj_ids):
-        box_xywh: list[float] = []
-        if boxes.size and idx < len(boxes):
-            box_xywh = [float(v) for v in boxes[idx].tolist()]
-            if box_format == "xywh_pixel" and image_size is not None and box_xywh:
-                box_xywh = _box_xywh_to_pixels(box_xywh, image_size)
-
-        instance: dict[str, Any] = {
-            "object_id": int(obj_id),
-            "score": float(probs[idx]) if idx < len(probs) else 0.0,
-            "label": label,
-            "box_xywh": box_xywh,
-        }
-        if include_masks and idx < len(masks):
-            instance["mask_rle"] = mask_to_rle(masks[idx])
-        instances.append(instance)
-    return instances
 
 
 def current_sam3_commit() -> str | None:
